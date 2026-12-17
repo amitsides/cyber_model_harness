@@ -1,0 +1,278 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!45!black,
+  urlcolor=blue!45!black,
+  pdftitle={Build Your Own Cyber Models},
+  pdfauthor={Amit Sides}
+}
+
+\definecolor{codegray}{gray}{0.94}
+\definecolor{commentgray}{gray}{0.40}
+\definecolor{keywordblue}{rgb}{0.05,0.20,0.55}
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codegray},
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  frame=single,
+  rulecolor=\color{black!25},
+  keywordstyle=\color{keywordblue},
+  commentstyle=\color{commentgray},
+  captionpos=b
+}
+\setlength{\emergencystretch}{3em}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\placeholder}[1]{\texttt{\{#1\}}}
+
+\title{\textbf{BYO Cyber Models}\\
+\large From Vulnerability Data to Sparse MoE and RLVR}
+\author{\textbf{Amit Sides}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This short tutorial describes a reusable path for building a cyber model:
+represent a vulnerability through several linked views, train a sparse
+Mixture-of-Experts model, store queryable embeddings, and use reinforcement
+learning with verifiable rewards for sequential decisions.  The reference
+separates representation training from decision training.  The goal is a
+reproducible research model for vulnerability analysis, exploit reasoning, and
+reverse engineering in an authorized laboratory.
+\end{abstract}
+
+\begin{quote}
+\textbf{Scope.} Use the data and generated programs only with owned or
+explicitly authorized fixtures.  Keep dynamic tests offline, disposable, and
+resource-limited.  The examples below describe data contracts and training
+mechanisms; they are not instructions for attacking a live system.
+\end{quote}
+
+\section{The BYO pipeline}
+
+The repository treats one vulnerability as several related observations:
+
+\begin{center}
+\fbox{\parbox{0.92\linewidth}{\centering
+memory evidence $\rightarrow$ reasoning $\rightarrow$ syscall sequence
+$\rightarrow$ exploit artifact $\rightarrow$ tokenization $\rightarrow$
+MoE representation $\rightarrow$ verifiable outcome}}
+\end{center}
+
+The important design choice is the linkage.  A model should not learn from an
+isolated C file or an isolated crash report when the same bug also has a
+reasoning trace, a memory state, a trigger sequence, and an outcome.  Preserve
+the common bug or episode identifier through every stage.
+
+\section{Training data}
+
+The data directory is organized as four useful views:
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabularx}{\linewidth}{@{}p{3.1cm}X@{}}
+\toprule
+\textbf{View} & \textbf{What it contributes} \\
+\midrule
+\placeholder{root}/memory/ & KASAN-style reports, dumps, allocation context, and
+memory-state evidence. \\
+\placeholder{root}/reasoning/ & Bug classification, feasibility, capability,
+dependencies, confidence, and analysis traces. \\
+\placeholder{root}/syscalls/ & Trigger sequences with arguments and memory state before
+and after an operation. \\
+\placeholder{root}/exploits/ & Annotated C artifacts spanning UAF, OOB read/write,
+double-free, race, filesystem, networking, IPC, and driver examples. \\
+\bottomrule
+\end{tabularx}
+\caption{The four views consumed by the training pipeline.}
+\end{table}
+
+The files in \placeholder{data\_root}/exploits/ are training artifacts, not
+proof that a model can reproduce their behavior.  Their comments preserve
+useful labels such as vulnerability type, subsystem, cache or object size,
+trigger path, and intended primitive.  Keep those labels with the source and
+compile or execute only inside a disposable test fixture.
+
+Mechanistic-pair records make the linkage explicit:
+
+\begin{equation}
+\text{operation sequence}\;\longrightarrow\;\text{memory transition}
+\;\longrightarrow\;\text{analysis or technique outcome}.
+\end{equation}
+
+Generated subsets can provide additional evaluation structure: use a
+70/15/15 unit split, diversified episodes, alignments, and semantic
+projections.  Use explicit train/validation/test manifests for CVE-level
+evaluation.  Split by bug and environment, not by adjacent lines from the same
+artifact.
+
+\section{Tokenization and MoE training}
+
+\subsection{Representation training entrypoint}
+
+This is the current end-to-end entrypoint.  It uses
+the tokenizer to parse the four views into
+\code{TokenizedArtifact} records containing token IDs, an attention mask,
+artifact type, vulnerability type, subsystem, confidence, complexity, and an
+expert ID.  The tokenizer adds an artifact prefix, pads to a fixed length, and
+reserves an EOS token.
+
+The pipeline then constructs \code{MoEModel} and \code{MoETrainer} from
+the model implementation.  Each step samples a batch, trims padding, applies
+causal next-token training, and updates the model.  After training, the final
+hidden state is mean-pooled for every artifact.  The durable outputs are:
+
+\begin{itemize}[leftmargin=*]
+  \item \code{run-{slug}.safetensor}: one named embedding per artifact;
+  \item \code{run-{slug}.index.json}: artifact type, vulnerability, subsystem,
+  expert, confidence, and content hash;
+  \item \code{run-{slug}.manifest.json}: configuration, corpus counts, loss,
+  expert distribution, and output names.
+\end{itemize}
+
+Writes are incremental and atomic.  The pipeline reloads the tensor file and
+checks exact self-retrieval, which verifies storage integrity rather than model
+generalization.
+
+The entrypoint is configured with environment variables, not command-line
+flags.  A small local run is:
+
+\begin{lstlisting}[language=bash,caption={A minimal representation run}]
+cd {train_dir}
+CYBER_DATA_DIR={data_root} \\
+CYBER_OUTPUT_DIR={output_dir} \\
+CYBER_TRAIN_STEPS={steps} \\
+CYBER_TRAIN_MAX_ARTIFACTS={max_artifacts} \\
+CYBER_TRAIN_SLUG={slug} \\
+python3 {train_command}
+\end{lstlisting}
+
+\subsection{Training plan}
+
+The execution plan around this entrypoint is:
+tokenize and validate data, initialize the MoE, train and checkpoint, evaluate
+on held-out data, export SafeTensors, test inference, and document the model.
+The representation entrypoint can combine tokenization, training, embedding,
+and query-store creation.  Treat the plan's accuracy,
+perplexity, expert-utilization, and robustness numbers as targets to measure,
+not as results already established by configuration alone.
+
+\subsection{The Transformers MoE integration}
+
+The MoE integration layer is a dispatch and kernel-integration component, not
+a dataset loader or trainer.
+Its \code{use_experts_implementation} decorator selects an expert forward
+implementation through \code{ExpertsInterface}: eager, batched matrix
+multiplication, grouped matrix multiplication, DeepGEMM, or SonicMoE.
+
+The grouped path flattens token--expert pairs, sorts them by expert, computes
+per-expert offsets, applies the expert gate/up/down projections, and combines
+the results with routing weights.  When an optimized grouped kernel is not
+available, the file registers a differentiable fallback.  This is the part to
+reuse when scaling dispatch; it should not be confused with the repository's
+training contract or edited as if it were application code.
+
+\section{RLVR: verifiable rewards and route replay}
+
+The RLVR component demonstrates two problems that appear when a sparse
+MoE is trained from delayed outcomes.
+
+\subsection{Turn-level credit}
+
+The fixture loader turns reward-bearing event prefixes into trajectories with
+a terminal success or failure reward.  After a supervised warm-up,
+\code{prefix_logits} evaluates the outcome belief after each prefix.  If
+\(\ell_t\) is the logit after turn \(t\), the implementation assigns credit
+using belief revision:
+
+\begin{equation}
+\Delta\ell_t=\ell_t-\ell_{t-1}, \qquad
+\operatorname{credit}_t=r\,\Delta\ell_t.
+\end{equation}
+
+Large absolute revisions identify pivotal turns.  This turns a sparse terminal
+label into a dense diagnostic signal without pretending that every turn caused
+the outcome.
+
+\subsection{Predictive routing replay}
+
+During a rollout, \code{record_routes} stores each block's
+\code{last_topk_idx}.  After off-policy updates, \code{router_drift} measures
+how many token/expert choices changed.  \code{replay_forward} passes the
+cached routes back through \code{route_overrides}, so the update uses the
+experts that produced the trajectory rather than silently selecting new ones.
+
+The file is a deterministic mechanism test on repository fixtures, not a full
+GRPO or PPO trainer.  Its value is that it verifies credit assignment and
+router replay before a larger RL loop is attempted.
+
+\section{Where the older entrypoints fit}
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabularx}{\linewidth}{@{}p{3.4cm}X@{}}
+\toprule
+\textbf{Component} & \textbf{Role} \\
+\midrule
+Legacy representation trainer & Consolidated Cyber-MoE training path with
+NumPy/Torch backends, synthetic self-tests, deterministic routing, checkpoints,
+and embedding storage.  It is a representation lane. \\
+Legacy PPO trainer & Earlier RLED/PPO environment scaffold:
+load a CVE, select an action, materialize a test artifact, step the environment,
+and update PPO.  Several components remain stubs or have interface mismatches,
+so it is not equivalent to the RLVR demonstration. \\
+\bottomrule
+\end{tabularx}
+\caption{How the legacy trainers relate to the representation and decision components.}
+\end{table}
+
+For a new BYO model, use the representation trainer for the data and
+representation contract, then add a verifiable decision loop like the RLVR
+component.  Keep the older PPO path as a separate experiment
+until its state, rollout, generator, environment, and reward interfaces are
+made consistent.
+
+\section{A clean BYO recipe}
+
+\begin{enumerate}[leftmargin=*]
+  \item Select one task: classify a vulnerability, retrieve a similar artifact,
+  reconstruct a causal operation sequence, or validate a bounded lab action.
+  \item Preserve identifiers and provenance across memory, reasoning, syscall,
+  exploit, and outcome records.
+  \item Run tokenization and the MoE pipeline on training data only; query the
+  resulting SafeTensors store for nearest artifacts.
+  \item Hold out bugs, builds, and environments.  Report task accuracy,
+  retrieval quality, expert utilization, and failure categories separately.
+  \item Add RLVR only after the deterministic encoder and a fake environment
+  pass tests.  Use a success oracle independent of the policy.
+  \item Cache routes, record old policy information, and preserve the complete
+  trajectory needed to reproduce each update.
+\end{enumerate}
+
+The RLED paper and Memory2Exploit benchmark provide the motivating sequential
+decision problem.  The repository's stronger reusable idea is the contract
+between linked evidence, sparse expert representations, queryable artifacts,
+and verifiable feedback.
+
+\section*{Source map}
+
+    This tutorial is based on Amit Sides' BYO Cyber Model repository.
+
+\end{document}
